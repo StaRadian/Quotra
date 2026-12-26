@@ -10,8 +10,25 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy)]
+struct HandleDrag {
+    start: (i32, i32),
+    offset: (i32, i32),
+}
+
+impl HandleDrag {
+    fn follow(self, x11: &x11::XShell) {
+        // GTK drag offsets are relative to the moving widget. Keep the initial
+        // grab point fixed in X pixels and use the root pointer on every update.
+        if let Some((px, py)) = x11.pointer() {
+            x11.move_to(px - self.offset.0, py - self.offset.1);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ShellState {
+    drag: Option<HandleDrag>,
     x11: Option<x11::XShell>,
     ready: bool,
     pinned: bool,
@@ -547,32 +564,53 @@ fn fingerprint(rows: &[Row], credit: &Option<String>, dark: bool) -> String {
 fn build_bar(bar: &GtkBox, demo: bool, dark: Rc<Cell<bool>>, window: &ApplicationWindow, shell: Shell, launcher: Launcher) -> BarView {
     let handle = label("⠿", "drag"); handle.set_tooltip_text(Some("드래그하여 이동 (창 관리자가 지원하는 경우)"));
     let gesture=gtk::GestureDrag::new(); gesture.set_button(1);
-    let origin=Rc::new(Cell::new(None::<(i32,i32)>));
-    { let shell=shell.clone(); let origin=origin.clone(); let window=window.clone(); gesture.connect_drag_begin(move |g,x,y| {
-        let mut state=shell.borrow_mut();
-        state.restore_position_checked=true; // Never override a drag with a late restore.
-        if let Some(x11)=&state.x11 { origin.set(x11.position()); }
-        else if let (Some(device),Some(surface))=(g.current_event_device(),window.surface()) {
-            if let Ok(top)=surface.downcast::<gdk::Toplevel>() {
-                if let Some((x,y))=g.widget().and_then(|w| w.translate_coordinates(&window,x,y)) { top.begin_move(&device,1,x,y,g.current_event_time()); }
+    handle.set_cursor_from_name(Some("grab"));
+    {
+        let shell = shell.clone();
+        let weak = window.downgrade();
+        gesture.connect_drag_begin(move |g, x, y| {
+            let Some(window) = weak.upgrade() else { return };
+            let Some((x, y)) = g.widget().and_then(|w| w.translate_coordinates(&window, x, y)) else { return };
+            let mut state = shell.borrow_mut();
+            state.restore_position_checked = true;
+            if let Some(x11) = &state.x11 {
+                let scale = f64::from(window.scale_factor());
+                state.drag = x11.position().map(|start| HandleDrag {
+                    start,
+                    offset: ((x * scale).round() as i32, (y * scale).round() as i32),
+                });
+            } else if let (Some(device), Some(surface)) = (g.current_event_device(), window.surface()) {
+                drop(state);
+                if let Ok(top) = surface.downcast::<gdk::Toplevel>() {
+                    top.begin_move(&device, 1, x, y, g.current_event_time());
+                }
             }
-        }
-    }); }
-    { let shell=shell.clone(); let origin=origin.clone(); let window=window.clone(); gesture.connect_drag_update(move |_,dx,dy| {
-        if let (Some((x,y)),Some(x11))=(origin.get(),shell.borrow().x11.as_ref()) {
-            let scale=window.scale_factor() as f64; x11.move_to(x+(dx*scale).round() as i32,y+(dy*scale).round() as i32);
-        }
-    }); }
-    { let origin=origin.clone(); let shell=shell.clone(); let weak=window.downgrade();
-      gesture.connect_drag_end(move |_,_,_| {
-          let start=origin.take();
-          if let Some(start)=start.filter(|_| position_opt_in()) {
-              let weak=weak.clone(); let shell=shell.clone();
-              glib::timeout_add_local_once(Duration::from_millis(120),move || {
-                  if let Some(window)=weak.upgrade() { save_drag_position(&window,&shell,start); }
-              });
-          }
-      });
+        });
+    }
+    {
+        let shell = shell.clone();
+        gesture.connect_drag_update(move |_, _, _| {
+            let state = shell.borrow();
+            if let (Some(drag), Some(x11)) = (state.drag, &state.x11) {
+                drag.follow(x11);
+            }
+        });
+    }
+    {
+        let shell = shell.clone();
+        let weak = window.downgrade();
+        gesture.connect_drag_end(move |_, _, _| {
+            let Some(drag) = shell.borrow_mut().drag.take() else { return };
+            if position_opt_in() {
+                let weak = weak.clone();
+                let shell = shell.clone();
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if let Some(window) = weak.upgrade().filter(|_| shell.borrow().drag.is_none()) {
+                        save_drag_position(&window, &shell, drag.start);
+                    }
+                });
+            }
+        });
     }
     handle.add_controller(gesture); bar.append(&handle);
     let demo_label=demo.then(|| label("DEMO", "demo"));
@@ -698,7 +736,7 @@ fn fit_bar(window: &ApplicationWindow, view: &BarView, shell: &Shell) {
         if state.x11.is_some() && state.last_workarea.is_some() && !state.restore_position_checked {
             state.restore_position_checked=true; restore=true;
         }
-        if state.x11.is_some() && state.last_workarea!=Some(area) {
+        if state.drag.is_none() && state.x11.is_some() && state.last_workarea!=Some(area) {
             if let Some(x11)=&state.x11 {
                 if let Some((x,y))=x11.position() {
                     let width=(window.width()*scale).min(area.2);
@@ -1331,7 +1369,12 @@ mod tests {
         let (hx,hy)=widget_point(&window,&view.handle,&shell);
         xtest(&["mousemove",&hx.to_string(),&hy.to_string()]); pump();
         xtest(&["mousedown","1"]); pump();
-        xtest(&["mousemove",&hx.to_string(),&(hy+25).to_string()]); pump();
+        // A single motion also works with incorrect widget-relative deltas.
+        for dy in [12, 36, 25] {
+            xtest(&["mousemove",&hx.to_string(),&(hy+dy).to_string()]); pump();
+            let current = shell.borrow().x11.as_ref().unwrap().position().unwrap();
+            assert!((current.1 - old.1 - dy).abs() <= 1, "drag lost grab point: {old:?} -> {current:?}, dy={dy}");
+        }
         xtest(&["mouseup","1"]); pump();
         let new=shell.borrow().x11.as_ref().unwrap().position().unwrap();
         assert!(new.1>old.1,"handle drag did not move the window: {old:?} -> {new:?}");
